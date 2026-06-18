@@ -249,7 +249,13 @@ def training_loop(
                     'sec_per_tick': sec_per_tick,
                     'sec_per_kimg': sec_per_kimg,
                 }
-                main_plots = {'samples': wandb.Image(grid_np)} if grid_np is not None else None
+                plot_caption = (
+                    f"nimg: {state.cur_nimg}, "
+                    f"nstep: {state.cur_step}, "
+                    f"ntime: {dnnlib.util.format_time(state.total_elapsed_time)} "
+                    f"({int(state.total_elapsed_time)}s)"
+                )
+                main_plots = {'samples': wandb.Image(grid_np, caption=plot_caption)} if grid_np is not None else None
 
                 monitoring.log_to_wandb(
                     wandb,
