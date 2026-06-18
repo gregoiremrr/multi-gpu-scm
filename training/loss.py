@@ -30,9 +30,28 @@ carries autograd is the `F_theta` primal -- which is exactly what we want
 the optimizer to update.
 """
 
+import math
 import torch
 import torch.func
 from torch_utils import persistence
+from torch_utils import training_stats
+
+#----------------------------------------------------------------------------
+# Supported precisions for the consistency-target / loss computation. The
+# value is kept as a string in the config (so training_options.json stays
+# JSON-serializable) and resolved to a torch.dtype here.
+
+_LOSS_DTYPES = {
+    'float64': torch.float64,
+    'float32': torch.float32,
+}
+
+def _resolve_loss_dtype(dtype):
+    if isinstance(dtype, torch.dtype):
+        return dtype
+    if dtype not in _LOSS_DTYPES:
+        raise ValueError(f'Unsupported loss_dtype {dtype!r}; expected one of {sorted(_LOSS_DTYPES)}')
+    return _LOSS_DTYPES[dtype]
 
 #----------------------------------------------------------------------------
 
@@ -48,6 +67,8 @@ class SCMLoss:
         use_tangent_norm=True,
         use_warmup=True,
         use_adaptive_weight=True,
+        divide_by_sigma=False,      # Prior weighting: keep full 1/sigma (scale 1) if True; cancel sigma_data part (scale sigma_data) if False.
+        loss_dtype='float64',       # Precision of the consistency-target / loss computation ('float64' or 'float32').
     ):
         self.P_mean = float(P_mean)
         self.P_std = float(P_std)
@@ -57,6 +78,8 @@ class SCMLoss:
         self.use_tangent_norm = bool(use_tangent_norm)
         self.use_warmup = bool(use_warmup)
         self.use_adaptive_weight = bool(use_adaptive_weight)
+        self.divide_by_sigma = bool(divide_by_sigma)
+        self.loss_dtype = _resolve_loss_dtype(loss_dtype)
 
     def __call__(self, model, images, labels=None, teacher=None, step=0):
         """Compute one sCM loss step.
@@ -117,8 +140,21 @@ class SCMLoss:
         F_theta, F_theta_grad, logvar = torch.func.jvp(
             fn, (scaled_xt, t), (vx, vt), has_aux=True,
         )
+        # Promote the consistency-target / loss computation to `loss_dtype`
+        # (float64 by default) for numerical stability (exp(-logvar) and the
+        # JVP rearrangement are precision-sensitive). Only these activation-
+        # sized tensors are promoted; the network forward/JVP graph stays in
+        # its training precision and gradients are cast back at the
+        # loss_dtype -> training-precision boundary, so the memory/compute
+        # overhead is negligible.
+        loss_dtype = self.loss_dtype
+        F_theta = F_theta.to(loss_dtype)
+        F_theta_grad = F_theta_grad.detach().to(loss_dtype)
+        logvar = logvar.to(loss_dtype)
         F_theta_sg = F_theta.detach()
-        F_theta_grad = F_theta_grad.detach()
+        cos_t, sin_t = cos_t.to(loss_dtype), sin_t.to(loss_dtype)
+        v_target = v_target.to(loss_dtype)
+        xt = xt.to(loss_dtype)
 
         # Stop-gradient regression target.
         y_sg_1 = cos_t * cos_t * (sigma_data * F_theta_sg - v_target)
@@ -129,9 +165,14 @@ class SCMLoss:
 
         # Tangent normalization (per-sample) -- removes the sigma_data scale
         # mismatch between F_theta-units and y_sg-units, and balances the
-        # contribution of every t.
+        # contribution of every t. We normalize by the *RMS* norm
+        # (||y_sg||_2 / sqrt(D)) rather than the raw L2 norm, so the constant
+        # c is calibrated to a per-element scale and the normalized residual
+        # stays O(1) regardless of resolution (matches the reference sCM
+        # implementations). sqrt(D) = sqrt(C*H*W) per sample.
         if self.use_tangent_norm:
-            y_sg_norm = y_sg.flatten(1).norm(dim=1)
+            D_elem = y_sg[0].numel()
+            y_sg_norm = y_sg.flatten(1).norm(dim=1) / math.sqrt(D_elem)
             y_sg_norm = y_sg_norm.view(-1, *([1] * (xt.ndim - 1)))
             y_sg = y_sg / (y_sg_norm + self.c_norm)
 
@@ -139,18 +180,35 @@ class SCMLoss:
         residual_sq = residual.square()
 
         if self.use_adaptive_weight:
-            # EDM2 sign convention: 0.5 * exp(-logvar) * res^2 + logvar.
-            # Equivalent (up to a sign on the learned scalar) to the form
-            # `0.5 * exp(w) * res^2 - w` used in the sCM reference pseudocode.
-            weighted_loss = (0.5 * torch.exp(-logvar) * residual_sq + logvar).mean()
+            # sCM/EDM2 adaptive weighting (per sample, EDM2 sign convention):
+            #     L_b = (1/D) * exp(-logvar_b) * ||residual_b||^2 + logvar_b
+            # where D = C*H*W is the per-sample data dimension. The 1/D
+            # normalisation makes the learned scalar resolution-invariant.
+            D = residual_sq[0].numel()
+            logvar_b = logvar.view(B)
+            res_sq_b = residual_sq.flatten(1).sum(dim=1)
+            weighted_loss = ((1.0 / D) * torch.exp(-logvar_b) * res_sq_b + logvar_b).mean()
         else:
             weighted_loss = residual_sq.mean()
 
-        stats = dict(
-            mse=residual_sq.mean().detach(),
-            logvar=logvar.mean().detach(),
-            r_warmup=torch.as_tensor(float(r_warmup), device=device),
-        )
+        # Prior weighting handled as a single global scalar on the loss. The
+        # 1/tan(t) part of the paper's w(t)=1/(sigma_data*tan t) is already
+        # folded into the cos structure of y_sg, so only the sigma_data factor
+        # is handled here: divide_by_sigma=True keeps the full 1/sigma prior
+        # (scale 1), divide_by_sigma=False cancels the sigma_data part (scale
+        # sigma_data). A constant scale only rescales the gradient; it leaves
+        # the logvar optimum unchanged.
+        weight_scale = 1.0 if self.divide_by_sigma else sigma_data
+        weighted_loss = weighted_loss * weight_scale
+
+        mse = residual_sq.mean().detach().to(torch.float32)
+        logvar_mean = logvar.mean().detach().to(torch.float32)
+        r_warmup_t = torch.as_tensor(float(r_warmup), device=device)
+        training_stats.report('Loss/mse', mse)
+        training_stats.report('Loss/logvar', logvar_mean)
+        training_stats.report('Loss/r_warmup', r_warmup_t)
+
+        stats = dict(mse=mse, logvar=logvar_mean, r_warmup=r_warmup_t)
         return weighted_loss, stats
 
 #----------------------------------------------------------------------------

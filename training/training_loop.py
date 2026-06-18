@@ -39,7 +39,7 @@ def training_loop(
     snapshot_nimg,          # Save model snapshot every N training images. None = disable.
     checkpoint_nimg,        # Save state checkpoint every N training images. None = disable.
     metrics_nimg,           # Compute eval metrics every N training images. None = disable.
-    metrics_kwargs,         # dict(metrics, ref_path, num_samples, max_batch_size). Required if metrics_nimg is set.
+    metrics_kwargs,         # dict(metrics, ref_path, num_samples, mind_num_samples, max_batch_size). Required if metrics_nimg is set.
 
     loss_scaling,           # Loss scaling factor for reducing FP16 under/overflows.
     cudnn_benchmark,        # Enable torch.backends.cudnn.benchmark?
@@ -179,8 +179,11 @@ def training_loop(
     while True:
         done = (state.cur_nimg >= total_nimg)
 
-        # Report status.
-        if status_nimg is not None and (done or state.cur_nimg % status_nimg == 0) and (state.cur_nimg != start_nimg or start_nimg == 0):
+        # Report status. On a fresh run, also fire once right after the first
+        # optimizer step (cur_step == 1) so training health shows up quickly
+        # instead of only after a full status interval. Skipped when resuming.
+        first_step_status = (start_nimg == 0 and state.cur_step == 1)
+        if status_nimg is not None and (done or state.cur_nimg % status_nimg == 0 or first_step_status) and (state.cur_nimg != start_nimg or start_nimg == 0):
             cur_time = time.time()
             state.total_elapsed_time += cur_time - prev_status_time
             cur_process = psutil.Process(os.getpid())
@@ -277,14 +280,26 @@ def training_loop(
                 ema_model.eval()
 
                 metric_start = time.time()
-                dist.print0(f'Computing metrics ({", ".join(metrics_kwargs["metrics"])}) '
-                            f'on {metrics_kwargs["num_samples"]} samples...')
+                # Distinguish per-metric sample budgets in the log.
+                metric_names = list(metrics_kwargs['metrics'])
+                fid_n = metrics_kwargs['num_samples']
+                mind_n = metrics_kwargs.get('mind_num_samples', 5000)
+                has_frechet = any(m in ('fid', 'fd_dinov2') for m in metric_names)
+                has_mind = any(m in ('mind', 'mind_dinov2') for m in metric_names)
+                samples_desc = []
+                if has_frechet:
+                    samples_desc.append(f'{fid_n} for FID/FD-DINOv2')
+                if has_mind:
+                    samples_desc.append(f'{mind_n} for MIND')
+                dist.print0(f'Computing metrics ({", ".join(metric_names)}) on '
+                            + ', '.join(samples_desc) + ' samples...')
                 metric_results = evaluation.compute_metrics(
                     model=ema_model,
                     encoder=encoder,
                     sampler_kwargs=sampler_kwargs,
                     ref_path=metrics_kwargs['ref_path'],
                     num_samples=metrics_kwargs['num_samples'],
+                    mind_num_samples=metrics_kwargs.get('mind_num_samples', 5000),
                     metrics=metrics_kwargs['metrics'],
                     max_batch_size=metrics_kwargs['max_batch_size'],
                     seed=0, # Fixed seed so each FID tick uses the same noise/labels
@@ -302,14 +317,16 @@ def training_loop(
                             cur_step=state.cur_step,
                             cur_nimg=state.cur_nimg,
                             elapsed_time=state.total_elapsed_time,
-                            main_metrics=metric_results,
+                            main_eval_metrics=metric_results,
                             metrics={'metric_eval_sec': metric_elapsed},
                         )
                 # Don't count the eval time as training time on the next tick.
                 prev_status_time = time.time()
 
-        # Save model snapshot.
-        if snapshot_nimg is not None and state.cur_nimg % snapshot_nimg == 0 and (state.cur_nimg != start_nimg or start_nimg == 0) and dist.get_rank() == 0:
+        # Save model snapshot. Never snapshot at the very start (before the
+        # first step); on a fresh run start_nimg == 0, so cur_nimg == start_nimg
+        # is the pre-training point we skip.
+        if snapshot_nimg is not None and state.cur_nimg % snapshot_nimg == 0 and state.cur_nimg != start_nimg and dist.get_rank() == 0:
             ema_list = ema.get() if ema is not None else optimizer.get_ema(model) if hasattr(optimizer, 'get_ema') else model
             ema_list = ema_list if isinstance(ema_list, list) else [(ema_list, '')]
             for ema_model, ema_suffix in ema_list:

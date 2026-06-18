@@ -120,10 +120,12 @@ class SCMModel(torch.nn.Module):
 # the predicted x_0 to an intermediate noise level and apply the consistency
 # function again ("multi-step consistency sampling").
 
-def sample(model, labels, n_samples, n_steps=2, noise=None):
+def sample(model, labels, n_samples, n_steps=2, noise=None, sigma_max=80.0, intermediate_t=1.1):
     device = next(model.parameters()).device
     sigma_data = model.sigma_data
-    t_max = float(np.pi / 2)
+    # Start at the EDM/EDM2 maximum noise level sigma_max=80 (sCM paper App. G.2),
+    # i.e. t_max = arctan(sigma_max / sigma_data), rather than exactly pi/2.
+    t_max = float(np.arctan(sigma_max / sigma_data))
 
     if noise is None:
         x = torch.randn(
@@ -133,8 +135,14 @@ def sample(model, labels, n_samples, n_steps=2, noise=None):
     else:
         x = noise * sigma_data
 
-    # Equally-spaced grid in t from t_max (pure noise) down to 0 (clean data).
-    schedule = torch.linspace(t_max, 0.0, n_steps + 1, device=device)
+    # Time grid from t_max (pure noise) down to 0 (clean data). For 2-step
+    # sampling the sCM paper uses a single intermediate node at t = 1.1
+    # (Song et al., 2023) instead of the midpoint of the grid; other step
+    # counts fall back to an equally-spaced grid.
+    if n_steps == 2:
+        schedule = torch.tensor([t_max, float(intermediate_t), 0.0], device=device)
+    else:
+        schedule = torch.linspace(t_max, 0.0, n_steps + 1, device=device)
 
     with torch.no_grad():
         for i in range(n_steps):

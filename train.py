@@ -60,14 +60,19 @@ config_presets = {
     'scm-cifar10': dnnlib.EasyDict(
         dataset='cifar10',
         cond=True,
-        total_nimg=200_000 * 256,
-        batch_size=256,
+        total_nsteps=200_000,
+        batch_size=128,
         t_scale=1000,
         p_uncond_labels=0.13,
         channels=128,
-        dropout=0.20,
+        dropout=0.0,
         lr=1e-4,
         max_clip_norm=1.0,
+        optimizer_kwargs=dnnlib.EasyDict(
+            class_name='torch.optim.RAdam',
+            betas=(0.9, 0.99),
+            eps=1e-8,
+        ),
         # sCM loss knobs (TrigFlow log-normal schedule + paper's tricks).
         P_mean=-1.0,
         P_std=1.4,
@@ -76,6 +81,10 @@ config_presets = {
         use_tangent_norm=True,
         use_warmup=True,
         use_adaptive_weight=True,
+        # Prior weighting on the data term: 1/sigma if True, 1 if False.
+        divide_by_sigma=False, # for stability
+        # Precision of the consistency-target / loss computation.
+        loss_dtype='float64',
     ),
 }
 
@@ -134,8 +143,10 @@ def setup_training_config(preset='scm-cifar10', **opts):
         raise click.ClickException(f'--data: Unsupported channel count {dataset_channels}')
 
     # sCM consistency model.
-    c.total_nimg = opts.total_nimg
     c.batch_size = opts.batch_size
+    # Durations are specified in optimizer steps; the training loop still works
+    # in image counts, so convert here (1 step == batch_size images).
+    c.total_nimg = opts.total_nsteps * opts.batch_size
     c.model_kwargs = dnnlib.EasyDict(
         class_name='training.model.SCMModel',
         sigma_data=opts.sigma_data,
@@ -158,8 +169,10 @@ def setup_training_config(preset='scm-cifar10', **opts):
         use_tangent_norm=opts.use_tangent_norm,
         use_warmup=opts.use_warmup,
         use_adaptive_weight=opts.use_adaptive_weight,
+        divide_by_sigma=opts.divide_by_sigma,
+        loss_dtype=opts.loss_dtype,
     )
-    c.optimizer_kwargs = dict(class_name='torch.optim.AdamW', weight_decay=1e-3, betas=(0.9, 0.999))
+    c.optimizer_kwargs = dnnlib.EasyDict(**opts.optimizer_kwargs)
     c.lr_kwargs = dnnlib.EasyDict(
         **opts.lr_scheduler_kwargs,
         base_lr=opts.lr,
@@ -173,13 +186,13 @@ def setup_training_config(preset='scm-cifar10', **opts):
     c.cudnn_benchmark = opts.bench
     c.force_finite = opts.force_finite
 
-    # I/O-related options.
-    c.status_nimg = opts.status or None
-    c.snapshot_nimg = opts.snapshot or None
-    c.checkpoint_nimg = opts.checkpoint or None
+    # I/O-related options. (Intervals are given in optimizer steps.)
+    c.status_nimg = opts.status * opts.batch_size if opts.status else None
+    c.snapshot_nimg = opts.snapshot * opts.batch_size if opts.snapshot else None
+    c.checkpoint_nimg = opts.checkpoint * opts.batch_size if opts.checkpoint else None
 
-    # Eval metrics (FID / FD-DINOv2).
-    c.metrics_nimg = opts.metrics or None
+    # Eval metrics (FID / FD-DINOv2). (Interval is given in optimizer steps.)
+    c.metrics_nimg = opts.metrics * opts.batch_size if opts.metrics else None
     if c.metrics_nimg is not None:
         if not opts.metric_ref:
             raise click.ClickException('--metrics requires --metric-ref')
@@ -189,6 +202,7 @@ def setup_training_config(preset='scm-cifar10', **opts):
             metrics=parse_metric_list(opts.metric_names),
             ref_path=opts.metric_ref,
             num_samples=opts.metric_num_samples,
+            mind_num_samples=opts.mind_num_samples,
             max_batch_size=opts.metric_batch_size,
         )
     else:
@@ -240,10 +254,10 @@ def launch_training(run_dir, pretrained_pkl, teacher_pkl, c):
     )
 
 #----------------------------------------------------------------------------
-# Parse an integer with optional power-of-two suffix:
-# 'Ki' = kibi = 2^10, 'Mi' = mebi = 2^20, 'Gi' = gibi = 2^30.
+# Parse an integer (image count or optimizer-step count) with optional
+# power-of-two suffix: 'Ki' = kibi = 2^10, 'Mi' = mebi = 2^20, 'Gi' = gibi = 2^30.
 
-def parse_nimg(s):
+def parse_count(s):
     if isinstance(s, int):
         return s
     if s.endswith('Ki'):
@@ -271,8 +285,8 @@ def parse_nimg(s):
 
 # Hyperparameters. (None by default => use the preset value)
 @click.option('--cond',             help='Train class-conditional model', metavar='BOOL',       type=bool, default=None)
-@click.option('--total_nimg',       help='Training duration', metavar='NIMG',                   type=parse_nimg, default=None)
-@click.option('--batch-size',       help='Total batch size', metavar='NIMG',                    type=parse_nimg, default=None)
+@click.option('--total_nsteps',     help='Training duration in optimizer steps', metavar='STEPS', type=parse_count, default=None)
+@click.option('--batch-size',       help='Total batch size', metavar='NIMG',                    type=parse_count, default=None)
 @click.option('--channels',         help='Channel multiplier', metavar='INT',                   type=click.IntRange(min=64), default=None)
 @click.option('--dropout',          help='Dropout probability', metavar='FLOAT',                type=click.FloatRange(min=0, max=1), default=None)
 @click.option('--t-scale',          help='Scaling for the t embedding', metavar='FLOAT',        type=click.FloatRange(min=0, min_open=True), default=None)
@@ -288,9 +302,11 @@ def parse_nimg(s):
 @click.option('--use-tangent-norm/--no-tangent-norm', help='Tangent-normalization trick',       default=None)
 @click.option('--use-warmup/--no-warmup',             help='Warm-up ramp on the JVP term',     default=None)
 @click.option('--use-adaptive-weight/--no-adaptive-weight', help='EDM2-style adaptive logvar weight', default=None)
+@click.option('--divide-by-sigma/--no-divide-by-sigma', help='Prior weighting on the data term: keep full 1/sigma if set, scale by sigma_data otherwise', default=None)
+@click.option('--loss-dtype',       help='Precision of the consistency-target / loss computation', metavar='STR', type=click.Choice(['float64', 'float32']), default=None)
 
 # Performance-related options.
-@click.option('--max-batch-gpu',    help='Limit batch size per GPU', metavar='NIMG',            type=parse_nimg, default=None, show_default=True)
+@click.option('--max-batch-gpu',    help='Limit batch size per GPU', metavar='NIMG',            type=parse_count, default=None, show_default=True)
 @click.option('--pin-memory',       help='Use pinned memory in the dataloader', metavar='BOOL', default=True, show_default=True)
 @click.option('--num-workers',      help='Number of workers in the dataloader', metavar='INT',  type=int, default=2, show_default=True)
 @click.option('--prefetch_factor',  help='Number of batches for each worker', metavar='INT',    type=int, default=2, show_default=True)
@@ -301,14 +317,15 @@ def parse_nimg(s):
 @click.option('--force-finite',     help='Zero NaN/Inf gradients before optimizer step',        metavar='BOOL', type=bool, default=True, show_default=True)
 
 # I/O-related options.
-@click.option('--status',           help='Interval of status prints', metavar='NIMG',           type=parse_nimg, default='128Ki', show_default=True)
-@click.option('--snapshot',         help='Interval of network snapshots', metavar='NIMG',       type=parse_nimg, default='8Mi', show_default=True)
-@click.option('--checkpoint',       help='Interval of training checkpoints', metavar='NIMG',    type=parse_nimg, default='128Mi', show_default=True)
+@click.option('--status',           help='Interval of status prints (optimizer steps)', metavar='STEPS',     type=parse_count, default='512', show_default=True)
+@click.option('--snapshot',         help='Interval of network snapshots (optimizer steps)', metavar='STEPS', type=parse_count, default='32Ki', show_default=True)
+@click.option('--checkpoint',       help='Interval of training checkpoints (optimizer steps)', metavar='STEPS', type=parse_count, default='512Ki', show_default=True)
 
 # Eval-metrics-related options.
-@click.option('--metrics',          help='Interval of FID/FD-DINOv2 evaluation. Disabled by default.', metavar='NIMG', type=parse_nimg, default=None, show_default=True)
-@click.option('--metric-names',     help='Comma-separated list of metrics to compute', metavar='LIST', type=str, default='fid', show_default=True)
-@click.option('--metric-num-samples', help='Number of generated samples to use for the metric', metavar='INT', type=click.IntRange(min=2), default=10000, show_default=True)
+@click.option('--metrics',          help='Interval of FID/FD-DINOv2/MIND evaluation in optimizer steps. Disabled by default.', metavar='STEPS', type=parse_count, default=None, show_default=True)
+@click.option('--metric-names',     help='Comma-separated list of metrics to compute (fid, fd_dinov2, mind, mind_dinov2)', metavar='LIST', type=str, default='fid', show_default=True)
+@click.option('--metric-num-samples', help='Number of generated samples for Fréchet metrics (fid, fd_dinov2)', metavar='INT', type=click.IntRange(min=2), default=10000, show_default=True)
+@click.option('--mind-num-samples', help='Number of generated samples for MIND metrics (mind, mind_dinov2)', metavar='INT', type=click.IntRange(min=2), default=5000, show_default=True)
 @click.option('--metric-ref',       help='Reference statistics .pkl/.npz', metavar='PATH', type=str, default='fid-refs/cifar10.pkl', show_default=True)
 @click.option('--metric-batch-size',help='Per-rank batch size for metric sampling/feature extraction', metavar='INT', type=click.IntRange(min=1), default=64, show_default=True)
 
