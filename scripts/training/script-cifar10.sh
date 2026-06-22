@@ -18,7 +18,7 @@ torchrun --standalone --nproc_per_node=4 train.py \
     --pretrained-pkl="$TEACHER" \
     --teacher-pkl="$TEACHER" \
     --preset=scm-cifar10 \
-    --max-batch-gpu=512 \
+    --max-batch-gpu=32 \
     --no-fp16 \
     --status=1000 \
     --snapshot=10000 \
@@ -28,4 +28,4 @@ torchrun --standalone --nproc_per_node=4 train.py \
     --metric-num-samples=20000 \
     --mind-num-samples=5000 \
     --metric-ref=../fid-refs/cifar10.pkl \
-    --metric-batch-size=512
+    --metric-batch-size=32

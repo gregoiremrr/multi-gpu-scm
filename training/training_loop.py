@@ -65,6 +65,9 @@ def training_loop(
 
     num_accumulation_rounds = batch_gpu_total // batch_gpu
     assert batch_size == batch_gpu * num_accumulation_rounds * dist.get_world_size()
+    dist.print0(f'Batch size: total {batch_size}, per-GPU {batch_gpu_total} '
+                f'(micro-batch {batch_gpu} x {num_accumulation_rounds} accumulation rounds), '
+                f'GPUs {dist.get_world_size()}')
     assert total_nimg % batch_size == 0
     assert status_nimg is None or status_nimg % batch_size == 0
     assert snapshot_nimg is None or snapshot_nimg % batch_size == 0
@@ -386,6 +389,21 @@ def training_loop(
 
                 loss = weighted_loss * (loss_scaling / num_accumulation_rounds)
                 loss.backward()
+
+        # DDP gradient sync. The sCM loss runs the JVP on the raw module
+        # (DDP's reducer hooks don't compose with torch.func), so DDP never
+        # all-reduces the gradients. Average them across ranks manually,
+        # coalesced into a single all-reduce for efficiency.
+        if dist.get_world_size() > 1:
+            grad_params = [p for p in model.parameters() if p.grad is not None]
+            flat = torch.cat([p.grad.flatten() for p in grad_params])
+            torch.distributed.all_reduce(flat)
+            flat.div_(dist.get_world_size())
+            offset = 0
+            for p in grad_params:
+                n = p.grad.numel()
+                p.grad.copy_(flat[offset:offset + n].view_as(p.grad))
+                offset += n
 
         # Run optimizer and update weights.
         lr = dnnlib.util.call_func_by_name(cur_nimg=state.cur_nimg, batch_size=batch_size, **lr_kwargs)

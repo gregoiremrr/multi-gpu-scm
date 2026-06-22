@@ -61,7 +61,7 @@ config_presets = {
         dataset='cifar10',
         cond=True,
         total_nsteps=200_000,
-        batch_size=128,
+        batch_size=256,
         t_scale=1000,
         p_uncond_labels=0.13,
         channels=128,
@@ -82,7 +82,7 @@ config_presets = {
         use_warmup=True,
         use_adaptive_weight=True,
         # Prior weighting on the data term: 1/sigma if True, 1 if False.
-        divide_by_sigma=False, # for stability
+        divide_by_sigma=False, # False for stability
         # Precision of the consistency-target / loss computation.
         loss_dtype='float64',
     ),
